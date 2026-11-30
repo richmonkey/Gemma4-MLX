@@ -64,13 +64,21 @@ class Gemma4Attention(nn.Module):
         batch, length, _ = x.shape
         return x.reshape(batch, length, heads, self.head_dim).transpose(0, 2, 1, 3)
 
+    def _apply_rope(self, x: mx.array, offset: int | mx.array) -> mx.array:
+        if x.shape[0] > 1:
+            offsets = mx.array(offset) if isinstance(offset, int) else offset
+            if offsets.ndim == 0:
+                # Give the Metal kernel an explicit offset for every batch row.
+                offset = mx.contiguous(mx.broadcast_to(offsets, (x.shape[0],)))
+        return self.rope(x, offset=offset)
+
     def project_kv(
         self, hidden_states: mx.array, *, offset: int | mx.array = 0
     ) -> tuple[mx.array, mx.array]:
         """返回 [batch, kv_heads, tokens, head_dim] 的 K 和 V，K 已应用 RoPE。"""
         keys = self._split_heads(self.k_proj(hidden_states), self.num_kv_heads)
         values = self._split_heads(self.v_proj(hidden_states), self.num_kv_heads)
-        return self.rope(self.k_norm(keys), offset=offset), self.v_norm(values)
+        return self._apply_rope(self.k_norm(keys), offset), self.v_norm(values)
 
     def _attention_mask(self, query_length: int, key_length: int) -> mx.array | str | None:
         if self.sliding_window is None or key_length <= self.sliding_window:
@@ -110,7 +118,7 @@ class Gemma4Attention(nn.Module):
             raise ValueError("K/V must contain at least as many positions as the query")
 
         queries = self._split_heads(self.q_proj(hidden_states), self.num_heads)
-        queries = self.rope(self.q_norm(queries), offset=offset)
+        queries = self._apply_rope(self.q_norm(queries), offset)
         output = mx.fast.scaled_dot_product_attention(
             queries, keys, values, scale=1.0, mask=self._attention_mask(length, key_length)
         )

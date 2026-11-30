@@ -583,6 +583,18 @@ Local Attention 需要限制历史缓存窗口为 512 tokens。
 
 Global Attention 则需要保留完整上下文所需的 KV 信息。
 
+通过 `model.make_cache()` 为每个会话创建缓存。首次传入完整 Prompt，后续
+只传入新增 token。`cache.position` 是下一 token 的绝对位置，
+`cache.layer_lengths` 给出每个实际存储层的有效长度。`cache.clear()`
+清除会话状态，可用同一个实例开始新会话。
+
+```python
+cache = model.make_cache()
+logits = model(prompt_ids, cache=cache, logits_to_keep=1)
+logits = model(next_ids, cache=cache, logits_to_keep=1)
+cache.clear()
+```
+
 ### 任务二：Prefill
 
 第一次推理时：
@@ -624,6 +636,21 @@ Global Attention 则需要保留完整上下文所需的 KV 信息。
 - EOT Token。
 - generation_config.json 中定义的其他结束 Token。
 - max_new_tokens。
+
+`GemmaModel.from_pretrained` 加载模型、Tokenizer 和生成设置。`generate`
+续写原始 Prompt，`chat` 和 `stream_chat` 通过官方格式渲染累计消息。
+每次生成都创建独立缓存，先执行一次 prefill，随后每步只传入上一个生成 token。
+默认使用 `generation_config.json` 的采样设置，传入 `temperature=0`
+切换为 Greedy。自定义 `seed` 可复现同一组采样设置下的输出。
+
+```python
+from gemma4_mlx import GemmaModel
+
+model = GemmaModel.from_pretrained("gemma-4-E2B-it")
+messages = [{"role": "user", "content": "请用一句话介绍 Transformer。"}]
+for chunk in model.stream_chat(messages, temperature=0, max_new_tokens=128):
+    print(chunk, end="", flush=True)
+```
 
 ### 验收标准
 

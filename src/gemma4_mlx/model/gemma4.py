@@ -8,10 +8,11 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from ..cache import KVCache
+from ..weights import GemmaWeightsLoader
 from .decoder import Gemma4DecoderLayer
 from .layers import Embedding, RMSNorm
 from .ple import Gemma4PLE
-from ..weights import GemmaWeightsLoader
 
 
 class Gemma4Model(nn.Module):
@@ -60,20 +61,35 @@ class Gemma4Model(nn.Module):
         self.embed_tokens = Embedding(config["vocab_size"], hidden_size)
         self.ple = Gemma4PLE(config)
         self.layers = [Gemma4DecoderLayer(config, i) for i in range(num_layers)]
+        self._cache_owner = object()
         self.norm = RMSNorm(hidden_size, config["rms_norm_eps"])
         self.embedding_scale = hidden_size**0.5
         self.final_logit_softcapping = config.get("final_logit_softcapping")
         if self.final_logit_softcapping is not None and self.final_logit_softcapping <= 0:
             raise ValueError("Final logit softcap must be positive")
 
+    def make_cache(self) -> KVCache:
+        """为一次新会话创建空缓存。共享消费者沿用来源层的 K/V。"""
+        windows = {
+            i: layer.self_attn.sliding_window
+            for i, layer in enumerate(self.layers)
+            if i not in self._kv_sources
+        }
+        return KVCache(windows, owner=self._cache_owner)
+
     def __call__(
         self,
         input_ids: mx.array,
         *,
         logits_to_keep: int = 0,
-        offset: int | mx.array = 0,
+        offset: int | mx.array | None = None,
+        cache: KVCache | None = None,
     ) -> mx.array:
-        """执行一次前向。`logits_to_keep=1` 只投影最后一个 token 的 logits。"""
+        """执行一次前向。`logits_to_keep=1` 只投影最后一个 token 的 logits。
+
+        传入 cache 后，只需提供新 token。绝对位置由缓存管理，
+        缓存随本次 logits 求值成功提交。
+        """
         if input_ids.ndim != 2 or not all(input_ids.shape):
             raise ValueError("Expected non-empty input IDs with shape [batch, tokens]")
         if not mx.issubdtype(input_ids.dtype, mx.integer):
@@ -81,20 +97,36 @@ class Gemma4Model(nn.Module):
         if logits_to_keep < 0:
             raise ValueError("logits_to_keep must be non-negative")
 
+        if cache is None:
+            return self._forward(input_ids, logits_to_keep, 0 if offset is None else offset)
+        if offset is not None:
+            raise ValueError("Offset is managed automatically while using a KV cache")
+        with cache._advance(self._cache_owner, *input_ids.shape) as (position, append):
+            logits = self._forward(input_ids, logits_to_keep, position, append)
+            mx.eval(logits)
+        return logits
+
+    def _forward(self, input_ids, logits_to_keep, offset, cache_append=None):
         hidden_states = self.embed_tokens(input_ids)
         hidden_states = hidden_states * mx.array(self.embedding_scale, dtype=hidden_states.dtype)
         per_layer_inputs = self.ple(input_ids, hidden_states)
 
         shared_kv = {}
         for i, layer in enumerate(self.layers):
-            if i in self._kv_producers:
-                shared_kv[i] = layer.project_kv(hidden_states, offset=offset)
-            source = self._kv_sources.get(i, i)
+            key_values = None
+            if i in self._kv_sources:
+                key_values = shared_kv[self._kv_sources[i]]
+            elif cache_append is not None or i in self._kv_producers:
+                key_values = layer.project_kv(hidden_states, offset=offset)
+                if cache_append is not None:
+                    key_values = cache_append(i, key_values)
+                if i in self._kv_producers:
+                    shared_kv[i] = key_values
             hidden_states = layer(
                 hidden_states,
                 per_layer_inputs[..., i, :],
                 offset=offset,
-                key_values=shared_kv.get(source),
+                key_values=key_values,
             )
 
         hidden_states = self.norm(hidden_states)

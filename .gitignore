@@ -2,3 +2,4 @@
 /gemma-4-E2B-it/
 inspect_checkpoint.py
 phase-1-weights.tsv
+__pycache__
