@@ -25,16 +25,29 @@ class Gemma4Model(nn.Module):
 
     @classmethod
     def from_pretrained(cls, model_path: str | Path) -> "Gemma4Model":
-        """从本地目录加载配置和 BF16 权重，也可直接传入权重文件或索引。"""
+        """从目录、权重文件或索引加载本地 BF16 或 MLX 4-bit checkpoint。"""
         path = Path(model_path)
         loader = GemmaWeightsLoader()
         weights = loader.map_weights(loader.load(path))
         directory = path if path.is_dir() else path.parent
         config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
         model = cls(config.get("text_config", config))
+        quantization = loader.quantization_options(config)
+        if quantization:
+            model._omit_shared_kv_parameters(weights)
+            nn.quantize(model, **quantization)
         loader.validate_weights(model, weights)
         model.load_weights(list(weights.items()), strict=True)
         return model
+
+    def _omit_shared_kv_parameters(self, weights: Mapping[str, mx.array]) -> None:
+        """共享层可省略整组投影和 K Norm，部分缺失由严格加载报错。"""
+        for i in self._kv_sources:
+            prefix = f"layers.{i}.self_attn."
+            kv_prefixes = tuple(prefix + name for name in ("k_proj.", "v_proj.", "k_norm."))
+            if not any(name.startswith(kv_prefixes) for name in weights):
+                attention = self.layers[i].self_attn
+                del attention.k_proj, attention.v_proj, attention.k_norm
 
     def __init__(self, config: Mapping[str, Any]):
         super().__init__()

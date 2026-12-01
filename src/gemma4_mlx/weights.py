@@ -13,11 +13,33 @@ from mlx.utils import tree_flatten
 _NON_TEXT = ("audio_tower.", "vision_tower.", "embed_audio.", "embed_vision.")
 _MODEL_PLE = ("embed_tokens_per_layer.", "per_layer_model_projection.", "per_layer_projection_norm.")
 _LAYER_PLE = ("per_layer_input_gate.", "per_layer_projection.", "post_per_layer_input_norm.")
-_EMBEDDING = "embed_tokens.weight"
+_TIED_PARAMETERS = ("weight", "scales", "biases")
 
 
 class GemmaWeightsLoader:
-    """将本地 checkpoint 的 BF16 文本张量转换为 MLX 参数名称。"""
+    """将本地 checkpoint 的文本张量转换为 MLX 参数名称。"""
+
+    def quantization_options(self, config: Mapping) -> dict[str, int | str]:
+        """读取 MLX affine 4-bit checkpoint 的全局量化参数。"""
+        primary = config.get("quantization")
+        alternate = config.get("quantization_config")
+        options = primary if primary is not None else alternate
+        if options is None:
+            return {}
+        if primary is not None and alternate is not None and primary != alternate:
+            raise ValueError("quantization and quantization_config disagree")
+        if not isinstance(options, dict):
+            raise ValueError("Expected an object for checkpoint quantization")
+        group_size = options.get("group_size")
+        bits = options.get("bits")
+        mode = options.get("mode", "affine")
+        if (
+            type(group_size) is not int or group_size not in (32, 64, 128)
+            or type(bits) is not int or bits != 4
+            or mode != "affine"
+        ):
+            raise ValueError(f"Unsupported checkpoint quantization: {options!r}")
+        return {"group_size": group_size, "bits": bits, "mode": mode}
 
     def load(self, model_path: str | Path) -> dict[str, mx.array]:
         """读取单个 Safetensors 文件、分片索引，或包含其一的模型目录。"""
@@ -68,16 +90,17 @@ class GemmaWeightsLoader:
     def map_weights(self, weights: Mapping[str, mx.array]) -> dict[str, mx.array]:
         """保留文本权重，映射 PLE 子模块并合并 tied embedding 的别名。"""
         mapped = {}
-        tied_head = None
+        tied_head = {}
         for original, value in weights.items():
             name = original.removeprefix("model.")
             if name.startswith(_NON_TEXT):
                 continue
-            name = name.removeprefix("language_model.")
-            if name == "lm_head.weight":
-                if tied_head is not None:
-                    raise ValueError(f"Duplicate tied LM head weight: {original}")
-                tied_head = value
+            name = name.removeprefix("language_model.").removeprefix("model.")
+            module, _, parameter = name.partition(".")
+            if module == "lm_head" and parameter in _TIED_PARAMETERS:
+                if parameter in tied_head:
+                    raise ValueError(f"Duplicate tied LM head parameter: {original}")
+                tied_head[parameter] = value
                 continue
             if name.startswith(_MODEL_PLE):
                 name = "ple." + name
@@ -89,14 +112,15 @@ class GemmaWeightsLoader:
                 raise ValueError(f"Duplicate text weight after mapping: {original} -> {name}")
             mapped[name] = value
 
-        if tied_head is not None:
-            embedding = mapped.setdefault(_EMBEDDING, tied_head)
-            if embedding is not tied_head and (
-                embedding.shape != tied_head.shape
-                or embedding.dtype != tied_head.dtype
-                or not mx.array_equal(embedding, tied_head, stream=mx.cpu).item()
+        for parameter, value in tied_head.items():
+            name = f"embed_tokens.{parameter}"
+            embedding = mapped.setdefault(name, value)
+            if embedding is not value and (
+                embedding.shape != value.shape
+                or embedding.dtype != value.dtype
+                or not mx.array_equal(embedding, value, stream=mx.cpu).item()
             ):
-                raise ValueError("Tied lm_head.weight disagrees with embed_tokens.weight")
+                raise ValueError(f"Tied lm_head.{parameter} disagrees with {name}")
         return mapped
 
     def validate_weights(self, model: nn.Module, weights: Mapping[str, mx.array]) -> None:
@@ -113,7 +137,9 @@ class GemmaWeightsLoader:
             actual = weights[name]
             if actual.shape != expected[name].shape:
                 errors.append(f"{name}: expected shape {expected[name].shape}, got {actual.shape}")
-            if actual.dtype != mx.bfloat16:
-                errors.append(f"{name}: expected BF16, got {actual.dtype}")
+            dtype = mx.uint32 if expected[name].dtype == mx.uint32 else mx.bfloat16
+            if actual.dtype != dtype:
+                label = "U32" if dtype == mx.uint32 else "BF16"
+                errors.append(f"{name}: expected {label}, got {actual.dtype}")
         if errors:
             raise ValueError("Invalid text checkpoint weights:\n" + "\n".join(errors))
