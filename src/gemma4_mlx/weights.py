@@ -2,7 +2,7 @@
 
 import json
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import mlx.core as mx
@@ -14,6 +14,7 @@ _NON_TEXT = ("audio_tower.", "vision_tower.", "embed_audio.", "embed_vision.")
 _MODEL_PLE = ("embed_tokens_per_layer.", "per_layer_model_projection.", "per_layer_projection_norm.")
 _LAYER_PLE = ("per_layer_input_gate.", "per_layer_projection.", "post_per_layer_input_norm.")
 _TIED_PARAMETERS = ("weight", "scales", "biases")
+_DTYPE_LABELS = {mx.uint32: "U32", mx.bfloat16: "BF16", mx.float16: "FP16", mx.float32: "FP32"}
 
 
 class GemmaWeightsLoader:
@@ -123,7 +124,13 @@ class GemmaWeightsLoader:
                 raise ValueError(f"Tied lm_head.{parameter} disagrees with {name}")
         return mapped
 
-    def validate_weights(self, model: nn.Module, weights: Mapping[str, mx.array]) -> None:
+    def validate_weights(
+        self,
+        model: nn.Module,
+        weights: Mapping[str, mx.array],
+        *,
+        dtype_for: Callable[[str, mx.array], mx.Dtype] | None = None,
+    ) -> None:
         """一次报告所有缺失、多余、形状不符和类型不符的文本参数。"""
         expected = dict(tree_flatten(model.parameters()))
         errors = []
@@ -137,9 +144,12 @@ class GemmaWeightsLoader:
             actual = weights[name]
             if actual.shape != expected[name].shape:
                 errors.append(f"{name}: expected shape {expected[name].shape}, got {actual.shape}")
-            dtype = mx.uint32 if expected[name].dtype == mx.uint32 else mx.bfloat16
+            template = expected[name]
+            dtype = mx.uint32 if template.dtype == mx.uint32 else mx.bfloat16
+            if dtype_for is not None:
+                dtype = dtype_for(name, template)
             if actual.dtype != dtype:
-                label = "U32" if dtype == mx.uint32 else "BF16"
+                label = _DTYPE_LABELS[dtype]
                 errors.append(f"{name}: expected {label}, got {actual.dtype}")
         if errors:
             raise ValueError("Invalid text checkpoint weights:\n" + "\n".join(errors))

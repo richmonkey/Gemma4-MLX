@@ -9,6 +9,7 @@ import mlx.core as mx
 
 from .chat_template import apply_chat_template
 from .generation import generate_tokens
+from .gguf import gguf_value
 from .model.gemma4 import Gemma4Model
 from .sampling import SamplingConfig
 from .tokenizer import GemmaTokenizer
@@ -40,12 +41,48 @@ class GemmaModel:
 
     @classmethod
     def from_pretrained(cls, model_path: str | Path) -> "GemmaModel":
-        """读取本地模型、Tokenizer 和同目录下的 generation_config.json。"""
+        """从 Safetensors 模型目录或单个 GGUF 文件加载文本推理。"""
         path = Path(model_path)
+        if path.suffix.lower() == ".gguf" and not path.is_dir():
+            model, metadata = Gemma4Model._from_gguf(path)
+            return cls._from_gguf_metadata(model, metadata)
         directory = path if path.is_dir() else path.parent
         config_path = directory / "generation_config.json"
         config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
         return cls(Gemma4Model.from_pretrained(path), GemmaTokenizer(directory), config)
+
+    @classmethod
+    def _from_gguf_metadata(cls, model: Gemma4Model, metadata: Mapping[str, Any]) -> "GemmaModel":
+        if gguf_value(metadata, "tokenizer.ggml.model") != "gemma4":
+            raise ValueError("Expected a Gemma 4 GGUF tokenizer")
+        if gguf_value(metadata, "tokenizer.ggml.add_space_prefix") is not False:
+            raise ValueError("Expected GGUF tokenizer.ggml.add_space_prefix to be false")
+        if gguf_value(metadata, "tokenizer.ggml.add_bos_token") is not True:
+            raise ValueError("Expected GGUF tokenizer.ggml.add_bos_token to be true")
+        tokenizer = GemmaTokenizer._from_gguf(
+            gguf_value(metadata, "tokenizer.ggml.tokens"),
+            gguf_value(metadata, "tokenizer.ggml.merges"),
+            gguf_value(metadata, "tokenizer.ggml.token_type"),
+            gguf_value(metadata, "tokenizer.ggml.unknown_token_id"),
+        )
+        special_tokens = {}
+        for token in ("<bos>", "<eos>", "<turn|>", "<|tool_response>"):
+            try:
+                special_tokens[token] = tokenizer.get_special_token_id(token)
+            except KeyError as exc:
+                raise ValueError(f"Missing GGUF special token: {token}") from exc
+        for kind in ("bos", "eos"):
+            key = f"tokenizer.ggml.{kind}_token_id"
+            if gguf_value(metadata, key) != special_tokens[f"<{kind}>"]:
+                raise ValueError(f"GGUF metadata {key} disagrees with the vocabulary")
+        config = {
+            "do_sample": True,
+            "temperature": gguf_value(metadata, "general.sampling.temp"),
+            "top_k": gguf_value(metadata, "general.sampling.top_k"),
+            "top_p": gguf_value(metadata, "general.sampling.top_p"),
+            "eos_token_id": [special_tokens[token] for token in ("<eos>", "<turn|>", "<|tool_response>")],
+        }
+        return cls(model, tokenizer, config)
 
     def stream_generate(
         self,

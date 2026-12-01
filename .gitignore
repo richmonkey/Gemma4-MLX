@@ -1,6 +1,7 @@
 /.venv
 /gemma-4-E2B-it/
 /gemma-4-e2b-it-4bit/
+/gemma-4-E2B-it-Q4_0.gguf
 inspect_checkpoint.py
 phase-1-weights.tsv
 __pycache__

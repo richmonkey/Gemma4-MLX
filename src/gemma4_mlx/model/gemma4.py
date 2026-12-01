@@ -9,6 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..cache import KVCache
+from ..gguf import gguf_text_config, gguf_weight_dtype, map_gguf_weights
 from ..weights import GemmaWeightsLoader
 from .decoder import Gemma4DecoderLayer
 from .layers import Embedding, RMSNorm
@@ -25,8 +26,11 @@ class Gemma4Model(nn.Module):
 
     @classmethod
     def from_pretrained(cls, model_path: str | Path) -> "Gemma4Model":
-        """从目录、权重文件或索引加载本地 BF16 或 MLX 4-bit checkpoint。"""
+        """加载本地 BF16、MLX 4-bit 或单文件 GGUF checkpoint。"""
         path = Path(model_path)
+        if path.suffix.lower() == ".gguf" and not path.is_dir():
+            model, _ = cls._from_gguf(path)
+            return model
         loader = GemmaWeightsLoader()
         weights = loader.map_weights(loader.load(path))
         directory = path if path.is_dir() else path.parent
@@ -39,6 +43,26 @@ class Gemma4Model(nn.Module):
         loader.validate_weights(model, weights)
         model.load_weights(list(weights.items()), strict=True)
         return model
+
+    @classmethod
+    def _from_gguf(cls, path: Path) -> tuple["Gemma4Model", dict]:
+        if not path.is_file():
+            raise FileNotFoundError(f"Checkpoint weights not found: {path}")
+        tensors, metadata = mx.load(path, format="gguf", return_metadata=True, stream=mx.cpu)
+        config = gguf_text_config(metadata, tensors.get("rope_freqs.weight"))
+        weights = map_gguf_weights(tensors)
+        model = cls(config)
+        model._omit_shared_kv_parameters(weights)
+
+        def quantization_for(name, module):
+            if not isinstance(module, (nn.Embedding, nn.Linear)) or name == "ple.per_layer_model_projection":
+                return False
+            return {"mode": "affine", "group_size": 32, "bits": 8 if name == "embed_tokens" else 4}
+
+        nn.quantize(model, class_predicate=quantization_for)
+        GemmaWeightsLoader().validate_weights(model, weights, dtype_for=gguf_weight_dtype)
+        model.load_weights(list(weights.items()), strict=True)
+        return model, metadata
 
     def _omit_shared_kv_parameters(self, weights: Mapping[str, mx.array]) -> None:
         """共享层可省略整组投影和 K Norm，部分缺失由严格加载报错。"""
